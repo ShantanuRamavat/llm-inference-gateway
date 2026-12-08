@@ -1,0 +1,31 @@
+{{- if .Values.classifier.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "gw.name" . }}-classifier
+  labels: {{- include "gw.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.classifier.replicas }}
+  selector: { matchLabels: { app.kubernetes.io/name: classifier, app.kubernetes.io/instance: {{ .Release.Name }} } }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: classifier, app.kubernetes.io/instance: {{ .Release.Name }} }
+    spec:
+      containers:
+        - name: worker
+          image: {{ .Values.classifierImage.repository }}:{{ .Values.classifierImage.tag }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env: [{ name: WORKER_MODE, value: {{ .Values.classifier.workerMode | quote }} }]
+          ports: [{ name: http, containerPort: 8001 }]
+          readinessProbe: { httpGet: { path: /health, port: http }, periodSeconds: 5 }
+          resources: { requests: { cpu: 250m, memory: 256Mi }, limits: { cpu: "2", memory: 2Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "gw.name" . }}-classifier
+  labels: {{- include "gw.labels" . | nindent 4 }}
+spec:
+  selector: { app.kubernetes.io/name: classifier, app.kubernetes.io/instance: {{ .Release.Name }} }
+  ports: [{ name: http, port: 8001, targetPort: http }]
+{{- end }}

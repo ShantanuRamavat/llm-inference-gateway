@@ -1,0 +1,65 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "gw.name" . }}
+  labels: {{- include "gw.labels" . | nindent 4 }}
+    app.kubernetes.io/name: gateway
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels: { app.kubernetes.io/name: gateway, app.kubernetes.io/instance: {{ .Release.Name }} }
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: gateway, app.kubernetes.io/instance: {{ .Release.Name }} }
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: /metrics
+    spec:
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext: { runAsNonRoot: true, runAsUser: 10001 }
+      containers:
+        - name: gateway
+          image: {{ include "gw.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["uvicorn", "gateway.main:app", "--factory", "--host", "0.0.0.0", "--port", "8000",
+                 "--timeout-graceful-shutdown", "{{ .Values.gracefulShutdownSeconds }}",
+                 "--no-access-log"]
+          ports: [{ name: http, containerPort: 8000 }]
+          envFrom: [{ secretRef: { name: {{ include "gw.name" . }}-secrets } }]
+          env:
+            - { name: GATEWAY_CONFIG_PATH, value: /etc/gateway/gateway.yaml }
+            - { name: GATEWAY_REDIS_URL, value: {{ .Values.env.redisUrl | quote }} }
+            - { name: GATEWAY_DATABASE_URL, value: {{ .Values.env.databaseUrl | quote }} }
+            - { name: GATEWAY_QDRANT_URL, value: {{ .Values.env.qdrantUrl | quote }} }
+            - { name: GATEWAY_SHED_LOOP_LAG_MS, value: {{ .Values.env.shedLoopLagMs | quote }} }
+            {{- with .Values.env.otlpEndpoint }}
+            - { name: OTEL_EXPORTER_OTLP_ENDPOINT, value: {{ . | quote }} }
+            {{- end }}
+          volumeMounts: [{ name: config, mountPath: /etc/gateway }]
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+            failureThreshold: 3
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 2
+            failureThreshold: 30
+          lifecycle:
+            preStop:
+              exec: { command: ["sleep", "{{ .Values.preStopSleepSeconds }}"] }
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: config
+          configMap: { name: {{ include "gw.name" . }}-config }

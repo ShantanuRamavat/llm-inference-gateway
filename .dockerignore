@@ -1,0 +1,17 @@
+.venv
+.git
+.github
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.uv-cache
+deploy
+loadtests
+docs
+tests
+results
+*.md
+!README.md
+.env

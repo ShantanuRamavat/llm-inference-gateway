@@ -1,0 +1,5 @@
+# Extra packages for WORKER_MODE=real (the slim image runs in fake mode without them).
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch>=2.3
+transformers>=4.42
+sentence-transformers>=3.0

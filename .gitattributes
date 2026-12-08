@@ -1,0 +1,3 @@
+# Keep LF everywhere: shell scripts, Lua and YAML run inside Linux containers.
+* text=auto eol=lf
+*.png binary

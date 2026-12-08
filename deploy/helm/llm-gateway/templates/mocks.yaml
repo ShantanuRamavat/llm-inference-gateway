@@ -1,0 +1,35 @@
+{{- if .Values.mocks.enabled }}
+{{- range $name := list "a" "b" }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "gw.name" $ }}-mock-{{ $name }}
+  labels: {{- include "gw.labels" $ | nindent 4 }}
+spec:
+  replicas: 1
+  selector: { matchLabels: { app.kubernetes.io/name: mock-{{ $name }}, app.kubernetes.io/instance: {{ $.Release.Name }} } }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: mock-{{ $name }}, app.kubernetes.io/instance: {{ $.Release.Name }} }
+    spec:
+      containers:
+        - name: mock
+          image: {{ include "gw.image" $ }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          args: ["uvicorn", "mock_backend.app:app", "--host", "0.0.0.0", "--port", "9000", "--no-access-log"]
+          env: [{ name: MOCK_NAME, value: mock-{{ $name }} }]
+          ports: [{ name: http, containerPort: 9000 }]
+          readinessProbe: { httpGet: { path: /health, port: http }, periodSeconds: 5 }
+          resources: { requests: { cpu: 100m, memory: 128Mi }, limits: { cpu: 500m, memory: 256Mi } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "gw.name" $ }}-mock-{{ $name }}
+  labels: {{- include "gw.labels" $ | nindent 4 }}
+spec:
+  selector: { app.kubernetes.io/name: mock-{{ $name }}, app.kubernetes.io/instance: {{ $.Release.Name }} }
+  ports: [{ name: http, port: 9000, targetPort: http }]
+{{- end }}
+{{- end }}

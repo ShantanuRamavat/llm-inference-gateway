@@ -1,0 +1,137 @@
+# Gateway routing config. Mounted into the container at /app/config/gateway.yaml.
+# ${VAR} and ${VAR:-default} are expanded from the environment at load time.
+#
+# A backend whose `enabled` resolves to false, or whose api_key_env is set but empty,
+# is skipped at startup, so this one file works with or without real model servers.
+
+defaults:
+  rate_limit:
+    requests_per_minute: 600
+    tokens_per_minute: 200000
+  cache:
+    exact_ttl_s: 3600
+    semantic_enabled: true
+    semantic_threshold: 0.95
+    semantic_ttl_s: 86400
+    semantic_embedding_model: embed-small   # a model alias below, served through the gateway's own batcher
+  retry:
+    max_attempts: 3          # total upstream attempts per request, across all candidate backends
+    base_backoff_ms: 50
+    max_backoff_ms: 1000
+  circuit_breaker:
+    failure_threshold: 5     # failures within window_s that open the breaker
+    window_s: 30
+    cooldown_s: 15           # open -> half-open after this long
+  health_check:
+    interval_s: 5
+    timeout_s: 2
+    unhealthy_after: 2       # consecutive failed probes before a backend is marked down
+
+backends:
+  # Two copies of the fake LLM, so failover and least-outstanding routing can be shown without a GPU.
+  - name: mock-a
+    type: openai
+    base_url: ${MOCK_A_URL:-http://mock-backend-a:9000/v1}
+    health_path: /health
+    max_concurrency: 256
+    timeouts: { connect_s: 2, ttft_s: 10, total_s: 120 }
+    pricing: { input_per_1m: 0.05, output_per_1m: 0.08 }
+
+  - name: mock-b
+    type: openai
+    base_url: ${MOCK_B_URL:-http://mock-backend-b:9000/v1}
+    health_path: /health
+    max_concurrency: 256
+    timeouts: { connect_s: 2, ttft_s: 10, total_s: 120 }
+    pricing: { input_per_1m: 0.05, output_per_1m: 0.08 }
+
+  # Hosted API. Skipped unless GROQ_API_KEY is set.
+  - name: groq
+    type: openai
+    base_url: https://api.groq.com/openai/v1
+    api_key_env: GROQ_API_KEY
+    health_path: /models
+    max_concurrency: 32
+    timeouts: { connect_s: 3, ttft_s: 15, total_s: 120 }
+    pricing: { input_per_1m: 0.05, output_per_1m: 0.08 }
+
+  # Local Ollama. Skipped unless OLLAMA_URL is set (e.g. http://host.docker.internal:11434).
+  - name: ollama
+    type: ollama
+    enabled: ${OLLAMA_ENABLED:-false}
+    base_url: ${OLLAMA_URL:-http://ollama:11434}
+    health_path: /api/tags
+    max_concurrency: 4
+    timeouts: { connect_s: 2, ttft_s: 60, total_s: 300 }
+    pricing: { input_per_1m: 0.0, output_per_1m: 0.0 }
+
+  # vLLM's OpenAI-compatible server. vLLM batches continuously on the GPU, so the gateway only caps
+  # concurrency in front of it instead of batching.
+  - name: vllm
+    type: openai
+    enabled: ${VLLM_ENABLED:-false}
+    base_url: ${VLLM_URL:-http://vllm:8000/v1}
+    health_path: /models
+    max_concurrency: 128
+    timeouts: { connect_s: 2, ttft_s: 30, total_s: 300 }
+    pricing: { input_per_1m: 0.0, output_per_1m: 0.0 }
+
+  # DistilRoBERTa classifier + MiniLM embedder worker. It has no batcher of its own, so the
+  # gateway micro-batches in front of it.
+  - name: classifier
+    type: classifier
+    base_url: ${CLASSIFIER_URL:-http://classifier:8001}
+    health_path: /health
+    max_concurrency: 4
+    timeouts: { connect_s: 2, ttft_s: 30, total_s: 30 }
+    pricing: { input_per_1m: 0.0, output_per_1m: 0.0 }
+    batching:
+      enabled: ${BATCHING_ENABLED:-true}
+      max_batch_size: 32
+      max_wait_ms: 5
+      max_queue: 10000
+      max_concurrent_batches: 2
+
+models:
+  mock-chat:
+    kind: chat
+    strategy: least_outstanding
+    targets:
+      - { backend: mock-a, model: mock-llm }
+      - { backend: mock-b, model: mock-llm }
+
+  # Single fixed backend, used by the gateway-overhead benchmark (loadtests/overhead.js).
+  bench-chat:
+    kind: chat
+    strategy: priority
+    targets:
+      - { backend: mock-a, model: mock-llm }
+
+  fast-chat:
+    kind: chat
+    strategy: priority         # Groq first, then Ollama, then the mock as a last resort
+    targets:
+      - { backend: groq, model: llama-3.1-8b-instant }
+      - { backend: ollama, model: "llama3.2" }
+      - { backend: mock-a, model: mock-llm }
+
+  local-chat:
+    kind: chat
+    strategy: weighted
+    targets:
+      - { backend: vllm, model: "Qwen/Qwen2.5-1.5B-Instruct", weight: 3 }
+      - { backend: ollama, model: "llama3.2", weight: 1 }
+      - { backend: mock-b, model: mock-llm, weight: 1 }
+
+  inclination:
+    kind: classify
+    strategy: priority
+    targets:
+      - { backend: classifier, model: inclination-distilroberta }
+
+  embed-small:
+    kind: embeddings
+    strategy: priority
+    targets:
+      - { backend: classifier, model: all-MiniLM-L6-v2 }
+      - { backend: mock-a, model: mock-embed }

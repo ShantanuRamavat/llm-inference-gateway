@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with: { enable-cache: true }
+      - run: uv sync --frozen --python 3.12
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with: { enable-cache: true }
+      - run: uv sync --frozen --python 3.12
+      - name: Unit tests (in-process mocks, fakeredis, in-memory Qdrant)
+        run: uv run pytest tests/unit -q
+      - name: Integration tests (Testcontainers Redis + PostgreSQL, live uvicorn servers)
+        run: uv run pytest tests/integration -q
+
+  build:
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    permissions: { contents: read, packages: write }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Image names (registry paths must be lowercase; the owner may not be)
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "IMAGE=ghcr.io/$owner/llm-gateway" >> "$GITHUB_ENV"
+          echo "CLASSIFIER_IMAGE=ghcr.io/$owner/llm-gateway-classifier" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: github.event_name == 'push'
+        with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
+      - name: Gateway image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: ${{ github.event_name == 'push' }}
+          tags: |
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:latest
+          cache-from: type=gha,scope=gateway
+          cache-to: type=gha,mode=max,scope=gateway
+      - name: Classifier image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: classifier/Dockerfile
+          push: ${{ github.event_name == 'push' }}
+          tags: |
+            ${{ env.CLASSIFIER_IMAGE }}:${{ github.sha }}
+            ${{ env.CLASSIFIER_IMAGE }}:latest
+          cache-from: type=gha,scope=classifier
+          cache-to: type=gha,mode=max,scope=classifier
+
+  smoke:
+    # Bring up the whole Compose stack and hit it with a short k6 run.
+    needs: [build]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start stack
+        run: |
+          docker compose -f deploy/docker-compose.yml up -d --build --wait --wait-timeout 180 \
+            gateway lb mock-backend-a mock-backend-b classifier redis postgres qdrant
+      - name: Wait for the gateway
+        run: |
+          for i in $(seq 1 60); do
+            curl -fsS http://localhost:8080/readyz && exit 0
+            sleep 2
+          done
+          docker compose -f deploy/docker-compose.yml logs gateway
+          exit 1
+      - uses: grafana/setup-k6-action@v1
+      - run: mkdir -p results && k6 run loadtests/smoke.js
+      - if: failure()
+        run: docker compose -f deploy/docker-compose.yml logs --tail 200
+      - run: docker compose -f deploy/docker-compose.yml down -v
+
+  deploy:
+    # Runs only when a cluster is configured: add a KUBECONFIG secret (base64 kubeconfig) to enable.
+    needs: [smoke]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      KUBECONFIG_B64: ${{ secrets.KUBECONFIG }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Image names (registry paths must be lowercase; the owner may not be)
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "IMAGE=ghcr.io/$owner/llm-gateway" >> "$GITHUB_ENV"
+          echo "CLASSIFIER_IMAGE=ghcr.io/$owner/llm-gateway-classifier" >> "$GITHUB_ENV"
+      - if: env.KUBECONFIG_B64 == ''
+        run: echo "No KUBECONFIG secret set; skipping deploy."
+      - uses: azure/setup-helm@v4
+        if: env.KUBECONFIG_B64 != ''
+      - name: Helm upgrade
+        if: env.KUBECONFIG_B64 != ''
+        run: |
+          echo "$KUBECONFIG_B64" | base64 -d > kubeconfig
+          export KUBECONFIG=$PWD/kubeconfig
+          helm upgrade --install llm-gateway deploy/helm/llm-gateway \
+            --set image.repository=${{ env.IMAGE }} --set image.tag=${{ github.sha }} \
+            --set classifierImage.repository=${{ env.CLASSIFIER_IMAGE }} --set classifierImage.tag=${{ github.sha }} \
+            --set secrets.adminToken=${{ secrets.GATEWAY_ADMIN_TOKEN }} \
+            --set secrets.groqApiKey=${{ secrets.GROQ_API_KEY }} \
+            --wait --timeout 5m

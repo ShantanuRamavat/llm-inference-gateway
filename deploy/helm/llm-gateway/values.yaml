@@ -1,0 +1,121 @@
+# Default values target a local kind cluster: images are loaded with `kind load`, and Redis,
+# PostgreSQL, Qdrant and the mock backends run in-cluster. For a real deployment, point the URLs
+# at managed services, set deps.enabled=false, and push images to a registry.
+
+image:
+  repository: ghcr.io/shantanuramavat/llm-gateway
+  tag: latest
+  pullPolicy: IfNotPresent
+
+classifierImage:
+  repository: ghcr.io/shantanuramavat/llm-gateway-classifier
+  tag: latest
+
+replicaCount: 2
+
+resources:
+  requests: { cpu: 250m, memory: 256Mi }
+  limits: { cpu: "1", memory: 512Mi }
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 8
+  targetCPUUtilizationPercentage: 60
+
+# Time a pod keeps serving in-flight streams after SIGTERM. The preStop sleep gives the Service
+# time to drop the pod from its endpoints before uvicorn stops accepting connections.
+# Keep terminationGracePeriodSeconds > preStopSleepSeconds + gracefulShutdownSeconds.
+terminationGracePeriodSeconds: 45
+preStopSleepSeconds: 5
+gracefulShutdownSeconds: 35
+
+service:
+  type: ClusterIP
+  port: 80
+
+ingress:
+  enabled: false
+  className: ""
+  host: gateway.local
+
+secrets:
+  adminToken: change-me-admin-token
+  bootstrapApiKey: gw-dev-key-change-me
+  groqApiKey: ""
+
+env:
+  redisUrl: redis://llm-gateway-redis:6379/0
+  databaseUrl: postgresql+asyncpg://gateway:gateway@llm-gateway-postgres:5432/gateway
+  qdrantUrl: http://llm-gateway-qdrant:6333
+  otlpEndpoint: ""   # e.g. http://jaeger-collector.observability:4317
+  # Shed load (fast 503 + Retry-After) while a pod's smoothed event-loop lag exceeds this; 0 = off.
+  shedLoopLagMs: 20
+
+# In-cluster Redis / PostgreSQL / Qdrant for demos (single replica, no persistence).
+deps:
+  enabled: true
+
+mocks:
+  enabled: true
+
+classifier:
+  enabled: true
+  workerMode: fake
+  replicas: 1
+
+# Routing config, rendered into a ConfigMap as gateway.yaml (same schema as config/gateway.yaml).
+config:
+  defaults:
+    rate_limit: { requests_per_minute: 600, tokens_per_minute: 200000 }
+    cache:
+      exact_ttl_s: 3600
+      semantic_enabled: true
+      semantic_threshold: 0.95
+      semantic_embedding_model: embed-small
+    retry: { max_attempts: 3, base_backoff_ms: 50, max_backoff_ms: 1000 }
+    circuit_breaker: { failure_threshold: 5, window_s: 30, cooldown_s: 15 }
+    health_check: { interval_s: 5, timeout_s: 2, unhealthy_after: 2 }
+  backends:
+    - name: mock-a
+      type: openai
+      base_url: http://llm-gateway-mock-a:9000/v1
+      health_path: /health
+      max_concurrency: 256
+      pricing: { input_per_1m: 0.05, output_per_1m: 0.08 }
+    - name: mock-b
+      type: openai
+      base_url: http://llm-gateway-mock-b:9000/v1
+      health_path: /health
+      max_concurrency: 256
+      pricing: { input_per_1m: 0.05, output_per_1m: 0.08 }
+    - name: groq
+      type: openai
+      base_url: https://api.groq.com/openai/v1
+      api_key_env: GROQ_API_KEY
+      health_path: /models
+      max_concurrency: 32
+      pricing: { input_per_1m: 0.05, output_per_1m: 0.08 }
+    - name: classifier
+      type: classifier
+      base_url: http://llm-gateway-classifier:8001
+      max_concurrency: 4
+      batching: { enabled: true, max_batch_size: 32, max_wait_ms: 5, max_concurrent_batches: 2 }
+  models:
+    mock-chat:
+      kind: chat
+      strategy: least_outstanding
+      targets: [{ backend: mock-a, model: mock-llm }, { backend: mock-b, model: mock-llm }]
+    bench-chat:
+      kind: chat
+      targets: [{ backend: mock-a, model: mock-llm }]
+    fast-chat:
+      kind: chat
+      strategy: priority
+      targets: [{ backend: groq, model: llama-3.1-8b-instant }, { backend: mock-a, model: mock-llm }]
+    inclination:
+      kind: classify
+      targets: [{ backend: classifier, model: inclination-distilroberta }]
+    embed-small:
+      kind: embeddings
+      targets: [{ backend: classifier, model: all-MiniLM-L6-v2 }, { backend: mock-a, model: mock-embed }]

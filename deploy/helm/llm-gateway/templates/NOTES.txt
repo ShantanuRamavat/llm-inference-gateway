@@ -1,0 +1,9 @@
+LLM gateway installed as "{{ include "gw.name" . }}".
+
+  kubectl port-forward svc/{{ include "gw.name" . }} 8080:{{ .Values.service.port }}
+  curl http://localhost:8080/v1/chat/completions \
+    -H "Authorization: Bearer <your bootstrap key>" -H "Content-Type: application/json" \
+    -d '{"model":"mock-chat","messages":[{"role":"user","content":"hello"}]}'
+
+Backends and breaker state:
+  curl -H "Authorization: Bearer <admin token>" http://localhost:8080/admin/backends
